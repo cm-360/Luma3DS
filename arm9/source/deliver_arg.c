@@ -30,6 +30,7 @@
 #include "config.h"
 #include "fs.h"
 #include "i2c.h"
+#include "screen.h"
 
 u8 *loadDeliverArg(void)
 {
@@ -71,7 +72,7 @@ u8 *loadDeliverArg(void)
                 bool hasMagic = memcmp(tlnc, "TLNC", 4) == 0;
                 u8 crcLen = tlnc[5];
                 u16 crc = *(u16 *)(tlnc + 6);
-                if (!hasMagic || crcLen <= 248 || crc != crc16(tlnc + 8, crcLen, 0xFFFF))
+                if (!hasMagic || (8 + crcLen) > 0x100 || crc != crc16(tlnc + 8, crcLen, 0xFFFF))
                     memset(tlnc, 0, 0x100);
 
                 memset(deliverArg + 0x400, 0, 0xC00);
@@ -122,13 +123,21 @@ bool isTwlToCtrLaunch(void)
 
     switch (twlTid & ~0xFFull)
     {
-        case 0x0000000000000000ull: // TWL Launcher -> Home menu (note: NS checks full TID)
+        case 0x0000000000000000ull: // TWL Launcher -> HOME menu (note: NS checks full TID)
         case 0x00030015484E4200ull: // TWL System Settings -> CTR System Settings (mset)
             return true;
         default:
             return false;
     }
 }
+
+typedef struct HMSysMenuArg {
+    u32 kind;               // what HOME Menu should do (not a bitmask)
+    u32 sourceUid;          // source: unshifted unique ID, e.g. 0x98 = HOME Menu (EUR)
+    u64 targetTid;          // title to start
+    u32 targetMediaType;    // 0 NAND, 1 SD, 2 gamecard
+    s32 parental3dPolicy;   // 1 grant 3D exemption, 0 clear it, -1 keep as-is
+} HMSysMenuArg;
 
 static bool configureHomebrewAutobootCtr(u8 *deliverArg)
 {
@@ -141,16 +150,33 @@ static bool configureHomebrewAutobootCtr(u8 *deliverArg)
         return false;
 
     u8 memtype = configData.autobootCtrAppmemtype;
+    // autobootCtrAppmemtype already checked, but it doesn't hurt to check again
+    memtype = memtype >= 5 ? 0 : memtype;
     deliverArg[0x400] = ISN3DS ? appmemtypesN3ds[memtype] : appmemtypesO3ds[memtype];
 
     // Determine whether to load from the SD card or from NAND. We don't support gamecards for this
     u32 category = (hbldrTid >> 32) & 0xFFFF;
     bool isSdApp = (category & 0x10) == 0 && category != 1; // not a system app nor a DLP child
-    *(u64 *)(deliverArg + 0x440) = hbldrTid;
-    *(u64 *)(deliverArg + 0x448) = isSdApp ? 1 : 0;
 
-    // Tell NS to run the title, and that it's not a title jump from legacy mode
-    *(u32 *)(deliverArg + 0x460) = (0 << 1) | (1 << 0);
+    if (!configData.autobootCtrUseNs)
+    {
+        // HOME Menu self-reboot path
+        HMSysMenuArg *hm = (HMSysMenuArg *)(deliverArg + 0x500);
+        hm->kind = 3;
+        hm->sourceUid = 0x98; // simulate source = HOME Menu
+        hm->targetTid = hbldrTid;
+        hm->targetMediaType = hm->targetTid == 0 ? 2 : (isSdApp ? 1 : 0);
+        hm->parental3dPolicy = -1;
+    }
+    else
+    {
+        // NS auto-launch path that does not involve starting HOME Menu
+        *(u64 *)(deliverArg + 0x440) = hbldrTid;
+        *(u64 *)(deliverArg + 0x448) = isSdApp ? 1 : 0;
+
+        // Tell NS to run the title, and that it's not a title jump from legacy mode
+        *(u32 *)(deliverArg + 0x460) = (0 << 1) | (1 << 0);
+    }
 
     // Whenever power button is held long enough ("force shutdown"), mcu sysmodule
     // stores a flag in free reg 0. It will clear it next boot.
@@ -198,6 +224,29 @@ static bool configureHomebrewAutobootTwl(u8 *deliverArg)
 
     *(u16 *)(tlnc + 6) = crc16(tlnc + 8, 0x18, 0xFFFF);
 
+    // Even though (when running TWL/AGB FIRM) the SoC is in O3DS mode, and the GPU also is,
+    // as well as most other components behaving as such (external RAM, L2C not usable, etc.),
+    // this is NOT the case for the LCD and adaptive backlight logic which retains FULL N3DS
+    // functionality, including a feature where the window is blended with a given color depending
+    // on the overall relative luminance of that window.
+
+    // However, Nintendo's own code mistakenly assumes the opposite, and clearly so ("if GPU in N3DS mode"
+    // checks, not passing N3DS extra adaptive backlight (ABL) to TWL/AGB_FIRM). This has implications:
+
+    // - Powersaving (ABL) settings in TWL/AGB_FIRM is inconsistent with *both* O3DS (because the new RGB blend LUT
+    // has been set to its current value by NATIVE_FIRM) and N3DS (because "pwn_cnt" and "inertia" are missing
+    // their N3DS-only bits)
+    // - "rave party" when booting into TWL/AGB_FIRM or O3DS NATIVE_FIRM without these regs (well, the LUT) initialized.
+    // Easiest way to do so is by leveraging the "DSi autooboot" feature Luma provides. It is worth noting at least
+    // the LUT survives hardware reboots (if Nintendo were using DSi software that was using TLNC-based reboots,
+    // they wouldn't have noticed).
+
+    // As such, zerofill these registers (from testing, hardware explicitly discards null values, so this
+    // should be fine). For now, only touch the Luma-initiated autoboot path
+
+    if (ISN3DS)
+        zerofillN3dsAblRegisters();
+
     CFG_BOOTENV = 3;
 
     return true;
@@ -215,7 +264,8 @@ bool configureHomebrewAutoboot(void)
     // Check if it is empty, and, of course, bail out if we aren't rebooting from
     // NATIVE_FIRM.
     // Checking if it is empty is necessary to let us reboot from autobooted hbmenu
-    // to hbmenu.
+    // to hbmenu. Actually, I don't exactly remember when this come into play? Maybe
+    // when NS doesn't boot HOME Menu and APT Reboot isn't used? TODO: revisit
 
     if (mode != 0)
         return false;
@@ -226,7 +276,12 @@ bool configureHomebrewAutoboot(void)
             if (deliverArg[i] != 0)
                 return false;
         }
-        for (u32 i = 0x440; i < 0x1000; i++)
+        for (u32 i = 0x440; i < 0x540; i++)
+        {
+            if (deliverArg[i] != 0)
+                return false;
+        }
+        for (u32 i = 0xD50; i < 0x1000; i++)
         {
             if (deliverArg[i] != 0)
                 return false;
